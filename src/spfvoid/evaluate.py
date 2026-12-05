@@ -12,7 +12,7 @@ DEFAULT_POLICY = "strict"
 MECHS = ("all", "include", "a", "mx", "ip4", "ip6", "exists", "ptr")
 LOOKUP_MECHS = ("include", "a", "mx", "exists", "ptr")
 ADDRESS_MECHS = ("a", "mx", "exists", "ptr")
-QUALIFIERS = {"+": "pass", "-": "fail", "~": "softfail", "?": "pass"}
+QUALIFIERS = {"+": "pass", "-": "fail", "~": "softfail", "?": "neutral"}
 STATUSES = ("ok", "nxdomain", "empty")
 INCLUDE_RESULTS = ("pass", "none")
 MAX_LOOKUPS = 10
@@ -54,12 +54,43 @@ def _ip4(value):
 
 
 def _ip6(value):
-    text = value.lower()
-    if ":" not in text or text.count(":") < 2:
+    text = value if isinstance(value, str) else ""
+    if not text:
         raise ValueError(ERROR)
-    if any(char not in "0123456789abcdef:" for char in text):
-        raise ValueError(ERROR)
-    return text
+    if "::" in text:
+        if text.count("::") != 1:
+            raise ValueError(ERROR)
+        left, _, right = text.partition("::")
+        left_groups = left.split(":") if left else []
+        right_groups = right.split(":") if right else []
+        if len(left_groups) + len(right_groups) > 7:
+            raise ValueError(ERROR)
+        groups = (
+            left_groups
+            + ["0"] * (8 - len(left_groups) - len(right_groups))
+            + right_groups
+        )
+    else:
+        groups = text.split(":")
+        if len(groups) != 8:
+            raise ValueError(ERROR)
+    total = 0
+    for group in groups:
+        if not group or len(group) > 4:
+            raise ValueError(ERROR)
+        if any(char not in "0123456789abcdefABCDEF" for char in group):
+            raise ValueError(ERROR)
+        number = int(group, 16)
+        if not 0 <= number <= 0xFFFF:
+            raise ValueError(ERROR)
+        total = (total << 16) | number
+    return total
+
+
+def _cidr_contains(address, target, prefix, bits):
+    """True when ``address`` lies inside the ``target/prefix`` network."""
+    mask = ((1 << prefix) - 1) << (bits - prefix)
+    return (address & mask) == (target & mask)
 
 
 def _address(value):
@@ -72,7 +103,9 @@ def _address(value):
 
 def canonical_policy(raw):
     """Serialize an SPF input into the bytes a mirror compares."""
-    return json.dumps(raw, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        raw, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(raw):
@@ -172,13 +205,13 @@ def plan_terms(state):
         return state
     lookups = 0
     for term in state["terms"]:
-        if term["mech"] in ("a", "mx", "exists", "include"):
+        if term["mech"] in LOOKUP_MECHS:
             lookups += 1
         if term["mech"] == "ip4":
             _check_cidr(term["value"], 32)
         if term["mech"] == "ip6":
             _check_cidr(term["value"], 128)
-    if lookups >= MAX_LOOKUPS:
+    if lookups > MAX_LOOKUPS:
         raise ValueError(ERROR)
     out = dict(state)
     out["lookups"] = lookups
@@ -189,13 +222,13 @@ def plan_terms(state):
 
 
 def _check_cidr(value, bits):
-    if "/" not in value:
+    if not isinstance(value, str) or "/" not in value:
         raise ValueError(ERROR)
     body, _, length = value.partition("/")
     if not length.isdigit():
         raise ValueError(ERROR)
     prefix = int(length)
-    if not 0 <= prefix:
+    if not 0 <= prefix <= bits:
         raise ValueError(ERROR)
     if bits == 32:
         _ip4(body)
@@ -217,32 +250,30 @@ def expand_terms(state):
             if lookups > MAX_LOOKUPS:
                 raise ValueError(ERROR)
         if mech == "ip4":
-            if state["family"] != "ip4":
-                continue
-            body, prefix = _check_cidr(term["value"], 32)
-            target = _ip4(body)
-            mask = 0 if prefix == 0 else ((1 << prefix) - 1) << (32 - prefix)
-            if (state["client"] & mask) == (target & mask):
-                return _match(state, term, lookups, voids)
+            if state["family"] == "ip4":
+                body, prefix = _check_cidr(term["value"], 32)
+                target = _ip4(body)
+                if _cidr_contains(state["client"], target, prefix, 32):
+                    return _match(state, term, lookups, voids)
             continue
         if mech == "ip6":
-            if state["family"] != "ip6":
-                continue
-            body, prefix = _check_cidr(term["value"], 128)
-            if prefix == 128 and body.lower() == state["client"]:
-                return _match(state, term, lookups, voids)
+            if state["family"] == "ip6":
+                body, prefix = _check_cidr(term["value"], 128)
+                target = _ip6(body)
+                if _cidr_contains(state["client"], target, prefix, 128):
+                    return _match(state, term, lookups, voids)
             continue
         if mech == "all":
-            return _match(state, {"q": "+", "mech": "all", "value": ""}, lookups, voids)
+            return _match(state, term, lookups, voids)
         entry = state["resolver"].get(term["value"])
         if not isinstance(entry, dict):
             raise ValueError(ERROR)
-        if entry["status"] == "nxdomain":
+        if entry["status"] in ("nxdomain", "empty"):
             voids += 1
             if voids > MAX_VOID:
                 raise ValueError(ERROR)
         if mech == "include":
-            if entry["status"] == "ok":
+            if entry["status"] == "ok" and entry["result"] == "pass":
                 return _match(state, term, lookups, voids)
             continue
         if mech == "exists" or mech == "ptr":
@@ -281,7 +312,7 @@ def judge_policy(state, policy=DEFAULT_POLICY):
     if state.get("state") != "expanded":
         return state
     mechs = [term["mech"] for term in state["terms"]]
-    if policy == "strict" and not mechs:
+    if policy == "strict" and (not mechs or mechs[-1] != "all"):
         raise ValueError(ERROR)
     weak = "ptr" in mechs or any(term["q"] == "?" for term in state["terms"])
     out = dict(state)
@@ -298,7 +329,7 @@ def _refuse(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: STAGES.index(stage)]),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "domain": "",
         "result": "",
         "matched": "",
